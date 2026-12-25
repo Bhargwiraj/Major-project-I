@@ -32,6 +32,68 @@ def test_health_supported_gestures_and_library():
         assert len(lib_data["categories"]) == 6
         assert len(lib_data["phrases"]) >= 60
 
+        model_resp = client.get("/api/gesture/model")
+        assert model_resp.status_code == 200
+        assert len(model_resp.content) > 1_000_000
+
+
+def test_ws_gesture_landmarks_mode():
+    open_palm = [
+        {"x": 0.50, "y": 0.80, "z": 0.0},
+        {"x": 0.42, "y": 0.72, "z": 0.0},
+        {"x": 0.36, "y": 0.65, "z": 0.0},
+        {"x": 0.30, "y": 0.58, "z": 0.0},
+        {"x": 0.25, "y": 0.52, "z": 0.0},
+        {"x": 0.44, "y": 0.55, "z": 0.0},
+        {"x": 0.44, "y": 0.44, "z": 0.0},
+        {"x": 0.44, "y": 0.35, "z": 0.0},
+        {"x": 0.44, "y": 0.27, "z": 0.0},
+        {"x": 0.50, "y": 0.53, "z": 0.0},
+        {"x": 0.50, "y": 0.42, "z": 0.0},
+        {"x": 0.50, "y": 0.33, "z": 0.0},
+        {"x": 0.50, "y": 0.25, "z": 0.0},
+        {"x": 0.56, "y": 0.55, "z": 0.0},
+        {"x": 0.56, "y": 0.44, "z": 0.0},
+        {"x": 0.56, "y": 0.35, "z": 0.0},
+        {"x": 0.56, "y": 0.27, "z": 0.0},
+        {"x": 0.62, "y": 0.58, "z": 0.0},
+        {"x": 0.63, "y": 0.47, "z": 0.0},
+        {"x": 0.64, "y": 0.38, "z": 0.0},
+        {"x": 0.65, "y": 0.30, "z": 0.0},
+    ]
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/gesture") as ws:
+            ws.send_json(
+                {
+                    "type": "landmarks",
+                    "frame_id": 10,
+                    "hands_landmarks": [],
+                    "language": "en",
+                }
+            )
+            empty_res = ws.receive_json()
+            assert empty_res["type"] == "recognition"
+            assert empty_res["hand_detected"] is False
+            assert empty_res["frame_id"] == 10
+
+            ws.send_json(
+                {
+                    "type": "landmarks",
+                    "frame_id": 11,
+                    "hands_landmarks": [open_palm],
+                    "handedness": "Right",
+                    "presence_scores": [0.95],
+                    "language": "hi",
+                }
+            )
+            res = ws.receive_json()
+            assert res["type"] == "recognition"
+            assert res["hand_detected"] is True
+            assert res["gesture_key"] == "OPEN_PALM"
+            assert res["sentence"] == "नमस्ते!"
+            assert res["frame_id"] == 11
+
 
 def test_recognize_blank_frame_returns_no_hand():
     blank = np.zeros((240, 320, 3), dtype=np.uint8)

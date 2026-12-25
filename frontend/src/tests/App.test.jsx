@@ -413,4 +413,28 @@ describe('SignBridge Voice Translator, Speaker & Gesture Integration', () => {
     fireEvent.click(screen.getByRole('button', { name: /^Backspace$/i }))
     expect(textbox.value).toBe('')
   })
+
+  it('activates Browser MediaPipe WASM mode when backend mediapipe_ready is false', async () => {
+    createSpeechSynthesisMock([{ name: 'Microsoft David', lang: 'en-US', voiceURI: 'david' }])
+    const origFetch = globalThis.fetch
+    globalThis.fetch = vi.fn(async (url, opts) => {
+      if (String(url).includes('/api/health')) {
+        return {
+          ok: true,
+          json: async () => ({
+            status: 'ok',
+            mediapipe_ready: false,
+            backend_tts_ready: true,
+            translation_provider: 'auto',
+            mediapipe_detail: 'Failed to initialize MediaPipe HandLandmarker: libGLESv2.so.2',
+            active_rooms: 0,
+          }),
+        }
+      }
+      return origFetch(url, opts)
+    })
+
+    renderAt('/recognize')
+    expect(await screen.findByText(/Browser WASM Ready/i)).toBeInTheDocument()
+  })
 })

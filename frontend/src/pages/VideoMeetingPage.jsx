@@ -190,6 +190,7 @@ export default function VideoMeetingPage() {
     cooldownMs: 2500,
     externalStream: localStream,
     enabled: inCall && gestureCamEnabled && cameraEnabled && Boolean(localStream),
+    preferBrowserWasm: Boolean(backendStatus.online && !backendStatus.mediapipeReady),
     onGestureConfirmed: handleLocalCallGesture,
   })
 

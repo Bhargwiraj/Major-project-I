@@ -41,8 +41,8 @@ class Settings:
         )
 
         # Translation API settings (kept strictly server-side, never exposed to frontend)
-        # Supported providers: "mymemory", "libretranslate", "google_cloud", "none"
-        self.TRANSLATION_PROVIDER: str = os.getenv("TRANSLATION_PROVIDER", "mymemory").strip().lower()
+        # Supported providers: "auto" (google_free -> mymemory), "mymemory", "google_free", "libretranslate", "google_cloud", "none"
+        self.TRANSLATION_PROVIDER: str = os.getenv("TRANSLATION_PROVIDER", "auto").strip().lower()
         self.TRANSLATION_API_URL: str = os.getenv("TRANSLATION_API_URL", "").strip()
         self.TRANSLATION_API_KEY: str = os.getenv("TRANSLATION_API_KEY", "").strip()
         self.TRANSLATION_API_EMAIL: str = os.getenv("TRANSLATION_API_EMAIL", "").strip()

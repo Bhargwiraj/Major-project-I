@@ -1,10 +1,12 @@
 import asyncio
 from datetime import datetime, timezone
 import json
+import time
 from typing import Any
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
 
-from app.models.schemas import LanguageCode
+from app.models.schemas import GestureRecognitionResponse, LanguageCode, LandmarkPoint
+from app.services.gesture_classifier import classify_multi_hand_landmarks
 from app.services.mediapipe_detector import hand_detector_service
 from app.services.room_manager import room_manager
 from app.services.translation_service import (
@@ -32,11 +34,96 @@ async def gesture_recognition_ws(websocket: WebSocket):
                 await websocket.send_json({"type": "pong"})
                 continue
 
-            image_b64 = payload.get("image_base64", "")
             lang: LanguageCode = payload.get("language", "en")
             if lang not in ("en", "hi", "es"):
                 lang = "en"
 
+            if msg_type == "landmarks":
+                started = time.perf_counter()
+                raw_hands = payload.get("hands_landmarks") or []
+                if not isinstance(raw_hands, list) or len(raw_hands) == 0:
+                    elapsed = round((time.perf_counter() - started) * 1000, 2)
+                    empty_resp = GestureRecognitionResponse(
+                        hand_detected=False,
+                        hands_count=0,
+                        processing_ms=elapsed,
+                        status_message="No hand detected. Position your hand clearly inside the frame.",
+                    ).model_dump()
+                    empty_resp["type"] = "recognition"
+                    empty_resp["frame_id"] = payload.get("frame_id")
+                    await websocket.send_json(empty_resp)
+                    continue
+
+                parsed_hands: list[list[LandmarkPoint]] = []
+                for hand in raw_hands[:2]:
+                    if isinstance(hand, list) and len(hand) == 21:
+                        try:
+                            parsed_hands.append(
+                                [
+                                    LandmarkPoint(
+                                        x=float(pt.get("x", 0.0)),
+                                        y=float(pt.get("y", 0.0)),
+                                        z=float(pt.get("z", 0.0)),
+                                    )
+                                    for pt in hand
+                                ]
+                            )
+                        except (TypeError, ValueError):
+                            continue
+
+                if not parsed_hands:
+                    elapsed = round((time.perf_counter() - started) * 1000, 2)
+                    bad_resp = GestureRecognitionResponse(
+                        hand_detected=False,
+                        hands_count=0,
+                        processing_ms=elapsed,
+                        status_message="No hand detected. Position your hand clearly inside the frame.",
+                    ).model_dump()
+                    bad_resp["type"] = "recognition"
+                    bad_resp["frame_id"] = payload.get("frame_id")
+                    await websocket.send_json(bad_resp)
+                    continue
+
+                raw_scores = payload.get("presence_scores") or []
+                scores = [
+                    float(raw_scores[i]) if i < len(raw_scores) else 0.9
+                    for i in range(len(parsed_hands))
+                ]
+                classification = classify_multi_hand_landmarks(
+                    hands_landmarks=parsed_hands,
+                    presence_scores=scores,
+                    language=lang,
+                )
+                elapsed = round((time.perf_counter() - started) * 1000, 2)
+                raw_handedness = payload.get("handedness")
+                handedness_str = (
+                    ", ".join(str(x) for x in raw_handedness if x)
+                    if isinstance(raw_handedness, list)
+                    else (str(raw_handedness) if raw_handedness else None)
+                )
+                landmark_resp = GestureRecognitionResponse(
+                    hand_detected=True,
+                    hands_count=len(parsed_hands),
+                    gesture_key=classification.gesture_key,
+                    gesture_name=classification.gesture_name,
+                    category=classification.category,
+                    hands_required=classification.hands_required,
+                    sentence=classification.sentence,
+                    translations=classification.translations,
+                    confidence=classification.confidence,
+                    handedness=handedness_str,
+                    landmarks=parsed_hands[0],
+                    hands_landmarks=parsed_hands,
+                    finger_states=classification.finger_states,
+                    processing_ms=elapsed,
+                    status_message=classification.status_message,
+                ).model_dump()
+                landmark_resp["type"] = "recognition"
+                landmark_resp["frame_id"] = payload.get("frame_id")
+                await websocket.send_json(landmark_resp)
+                continue
+
+            image_b64 = payload.get("image_base64", "")
             if not image_b64:
                 await websocket.send_json(
                     {

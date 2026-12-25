@@ -74,8 +74,16 @@ export default function DashboardPage() {
           <StatusBadge tone={backendStatus.online ? 'success' : 'danger'}>
             {backendStatus.online ? 'FastAPI Online' : 'FastAPI Offline'}
           </StatusBadge>
-          <StatusBadge tone={backendStatus.mediapipeReady ? 'cyan' : 'warning'}>
-            {backendStatus.mediapipeReady ? 'MediaPipe HandLandmarker Ready' : 'Detector Pending'}
+          <StatusBadge
+            tone={
+              backendStatus.mediapipeReady || backendStatus.online ? 'cyan' : 'warning'
+            }
+          >
+            {backendStatus.mediapipeReady
+              ? 'MediaPipe HandLandmarker Ready'
+              : backendStatus.online
+              ? 'Browser MediaPipe WASM Ready'
+              : 'Detector Pending'}
           </StatusBadge>
         </div>
       </div>

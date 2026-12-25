@@ -48,6 +48,37 @@ export function recognizeImageFrame(imageBase64, language = 'en') {
   })
 }
 
+export function classifyLandmarksRest(
+  handsLandmarks,
+  handedness = null,
+  presenceScores = [],
+  language = 'en'
+) {
+  const firstHand = handsLandmarks?.[0]
+  if (!Array.isArray(firstHand) || firstHand.length !== 21) {
+    return Promise.resolve({
+      hand_detected: false,
+      hands_count: 0,
+      processing_ms: 0,
+      status_message: 'No hand detected. Position your hand clearly inside the frame.',
+    })
+  }
+  const secondHand = handsLandmarks?.[1]
+  return requestJson('/api/gesture/classify-landmarks', {
+    method: 'POST',
+    body: JSON.stringify({
+      landmarks: firstHand,
+      second_hand_landmarks:
+        Array.isArray(secondHand) && secondHand.length === 21 ? secondHand : null,
+      handedness: Array.isArray(handedness) ? handedness.join(', ') : handedness || null,
+      presence_score: typeof presenceScores?.[0] === 'number' ? presenceScores[0] : 0.92,
+      second_presence_score:
+        typeof presenceScores?.[1] === 'number' ? presenceScores[1] : 0.92,
+      language,
+    }),
+  })
+}
+
 export function translateSentence(text, targetLanguage, sourceLanguage = null) {
   return requestJson('/api/translate', {
     method: 'POST',

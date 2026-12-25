@@ -1,5 +1,8 @@
 import asyncio
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
+
+from app.config import get_settings
 
 from app.models.schemas import (
     ClassifyLandmarksRequest,
@@ -39,6 +42,20 @@ def list_supported_gestures():
             for key, meta in GESTURE_PHRASES.items()
         ],
     }
+
+
+@router.get("/model")
+def download_hand_landmarker_model():
+    """Serve the official MediaPipe HandLandmarker task bundle for browser WASM fallback."""
+    model_path = get_settings().MEDIAPIPE_MODEL_PATH
+    if not model_path.exists():
+        raise HTTPException(status_code=404, detail="HandLandmarker model file not found.")
+    return FileResponse(
+        path=str(model_path),
+        media_type="application/octet-stream",
+        filename="hand_landmarker.task",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
 
 
 @router.get("/library")

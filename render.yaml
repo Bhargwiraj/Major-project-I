@@ -12,7 +12,7 @@ services:
       - key: APP_ENV
         value: production
       - key: TRANSLATION_PROVIDER
-        value: mymemory
+        value: auto
       - key: TTS_PROVIDER
         value: gtts
       - key: MEDIAPIPE_MODEL_PATH

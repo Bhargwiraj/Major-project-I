@@ -1,9 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { HAND_CONNECTIONS } from '../constants/gestures'
-import { getGestureWebSocketUrl } from '../services/api'
+import { classifyLandmarksRest, getGestureWebSocketUrl } from '../services/api'
+import {
+  detectHandsInVideo,
+  ensureBrowserHandLandmarker,
+} from '../services/browserHandLandmarker'
 
 const DEFAULT_STABILITY_FRAMES = 4
 const DEFAULT_COOLDOWN_MS = 2500
+const BACKEND_INIT_FAILURE_RE =
+  /Failed to initialize MediaPipe|libGLESv2|Hand detector unavailable/i
 
 export function useGestureRecognizer({
   language = 'en',
@@ -13,6 +19,7 @@ export function useGestureRecognizer({
   onGestureConfirmed,
   externalStream = null,
   enabled = true,
+  preferBrowserWasm = false,
 } = {}) {
   const videoRef = useRef(null)
   const overlayCanvasRef = useRef(null)
@@ -31,6 +38,17 @@ export function useGestureRecognizer({
   const candidateRef = useRef({ key: null, count: 0, noHandFrames: 0 })
   const cooldownUntilRef = useRef(0)
   const heldInsertedKeyRef = useRef(null)
+
+  // Hybrid Edge MediaPipe WASM fallback state when server lacks libGLESv2 / OpenGL
+  const detectorModeRef = useRef(preferBrowserWasm ? 'browser_wasm' : 'backend')
+  const browserWasmReadyRef = useRef(false)
+  const browserWasmLoadingRef = useRef(false)
+  const browserWasmFailedRef = useRef(false)
+  const lastVideoTsRef = useRef(0)
+
+  const [detectorMode, setDetectorMode] = useState(
+    preferBrowserWasm ? 'browser_wasm' : 'backend'
+  )
 
   useEffect(() => {
     languageRef.current = language
@@ -67,6 +85,49 @@ export function useGestureRecognizer({
     threshold: stabilityThreshold,
   })
   const [cooldownRemainingMs, setCooldownRemainingMs] = useState(0)
+
+  const initBrowserWasm = useCallback(() => {
+    if (
+      browserWasmReadyRef.current ||
+      browserWasmLoadingRef.current ||
+      browserWasmFailedRef.current
+    ) {
+      return
+    }
+    browserWasmLoadingRef.current = true
+    setDetection((prev) => ({
+      ...prev,
+      statusMessage: 'Loading browser MediaPipe HandLandmarker (WASM)...',
+    }))
+
+    ensureBrowserHandLandmarker()
+      .then(() => {
+        browserWasmReadyRef.current = true
+        browserWasmLoadingRef.current = false
+        setDetection((prev) => ({
+          ...prev,
+          statusMessage:
+            'Browser MediaPipe WASM ready — show a supported hand gesture to begin.',
+        }))
+      })
+      .catch((err) => {
+        browserWasmLoadingRef.current = false
+        browserWasmFailedRef.current = true
+        setDetection((prev) => ({
+          ...prev,
+          statusMessage:
+            err?.message ||
+            'Unable to initialize MediaPipe in browser or backend.',
+        }))
+      })
+  }, [])
+
+  useEffect(() => {
+    if (preferBrowserWasm && detectorModeRef.current !== 'browser_wasm') {
+      detectorModeRef.current = 'browser_wasm'
+      setDetectorMode('browser_wasm')
+    }
+  }, [preferBrowserWasm])
 
   const clearOverlay = useCallback(() => {
     const canvas = overlayCanvasRef.current
@@ -145,6 +206,17 @@ export function useGestureRecognizer({
 
   const handleServerResult = useCallback(
     (data) => {
+      if (
+        detectorModeRef.current === 'backend' &&
+        BACKEND_INIT_FAILURE_RE.test(data?.status_message || '') &&
+        !browserWasmFailedRef.current
+      ) {
+        detectorModeRef.current = 'browser_wasm'
+        setDetectorMode('browser_wasm')
+        initBrowserWasm()
+        return
+      }
+
       const handDetected = Boolean(data.hand_detected)
       const gestureKey = data.gesture_key || null
       const confidence = typeof data.confidence === 'number' ? data.confidence : null
@@ -232,7 +304,7 @@ export function useGestureRecognizer({
         )
       }
     },
-    [drawLandmarks, stabilityThreshold, triggerConfirmed]
+    [drawLandmarks, initBrowserWasm, stabilityThreshold, triggerConfirmed]
   )
 
   const connectWebSocket = useCallback(() => {
@@ -274,8 +346,80 @@ export function useGestureRecognizer({
   const captureAndSendFrame = useCallback(() => {
     const video = videoRef.current
     const ws = wsRef.current
-    if (!video || !ws || ws.readyState !== WebSocket.OPEN) return
-    if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) return
+    if (!video || video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) {
+      return
+    }
+
+    if (detectorModeRef.current === 'browser_wasm') {
+      if (!browserWasmReadyRef.current) {
+        initBrowserWasm()
+        return
+      }
+
+      const now = Date.now()
+      const ts = Math.max(performance.now(), lastVideoTsRef.current + 1)
+      lastVideoTsRef.current = ts
+
+      let localResult = null
+      try {
+        localResult = detectHandsInVideo(video, ts)
+      } catch {
+        return
+      }
+
+      if (!localResult || localResult.handsLandmarks.length === 0) {
+        inFlightRef.current = false
+        handleServerResult({
+          hand_detected: false,
+          hands_count: 0,
+          processing_ms: 0,
+          status_message:
+            'No hand detected. Position your hand clearly inside the frame.',
+        })
+        return
+      }
+
+      // Draw landmarks immediately for smooth real-time tracking overlay
+      drawLandmarks(localResult.handsLandmarks)
+
+      if (inFlightRef.current && now - lastSentAtRef.current < 1500) {
+        return
+      }
+
+      inFlightRef.current = true
+      lastSentAtRef.current = now
+      frameIdRef.current += 1
+
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(
+          JSON.stringify({
+            type: 'landmarks',
+            frame_id: frameIdRef.current,
+            hands_landmarks: localResult.handsLandmarks,
+            handedness: localResult.handedness,
+            presence_scores: localResult.presenceScores,
+            language: languageRef.current,
+          })
+        )
+      } else {
+        classifyLandmarksRest(
+          localResult.handsLandmarks,
+          localResult.handedness,
+          localResult.presenceScores,
+          languageRef.current
+        )
+          .then((res) => {
+            inFlightRef.current = false
+            handleServerResult(res)
+          })
+          .catch(() => {
+            inFlightRef.current = false
+          })
+      }
+      return
+    }
+
+    if (!ws || ws.readyState !== WebSocket.OPEN) return
 
     const now = Date.now()
     if (inFlightRef.current && now - lastSentAtRef.current < 2000) {
@@ -309,7 +453,7 @@ export function useGestureRecognizer({
         language: languageRef.current,
       })
     )
-  }, [])
+  }, [drawLandmarks, handleServerResult, initBrowserWasm])
 
   const stopCamera = useCallback(() => {
     if (timerRef.current) {
@@ -340,8 +484,11 @@ export function useGestureRecognizer({
     setStabilityProgress({ gestureName: null, count: 0, threshold: stabilityThreshold })
     setDetection({
       handDetected: false,
+      handsCount: 0,
       gestureKey: null,
       gestureName: null,
+      category: null,
+      handsRequired: null,
       sentence: null,
       translations: null,
       confidence: null,
@@ -360,6 +507,9 @@ export function useGestureRecognizer({
       }
       setCameraActive(true)
       connectWebSocket()
+      if (detectorModeRef.current === 'browser_wasm') {
+        initBrowserWasm()
+      }
       return true
     }
 
@@ -386,9 +536,15 @@ export function useGestureRecognizer({
       setCameraActive(true)
       setDetection((prev) => ({
         ...prev,
-        statusMessage: 'Camera active — show a supported hand gesture to begin.',
+        statusMessage:
+          detectorModeRef.current === 'browser_wasm'
+            ? 'Loading browser MediaPipe HandLandmarker (WASM)...'
+            : 'Camera active — show a supported hand gesture to begin.',
       }))
       connectWebSocket()
+      if (detectorModeRef.current === 'browser_wasm') {
+        initBrowserWasm()
+      }
       return true
     } catch (err) {
       let friendly = 'Unable to access webcam.'
@@ -406,7 +562,7 @@ export function useGestureRecognizer({
       setCameraActive(false)
       return false
     }
-  }, [connectWebSocket, externalStream])
+  }, [connectWebSocket, externalStream, initBrowserWasm])
 
   // Sync externalStream (when embedded in VideoMeeting)
   useEffect(() => {
@@ -430,17 +586,22 @@ export function useGestureRecognizer({
     }
     setCameraActive(true)
     connectWebSocket()
-  }, [clearOverlay, connectWebSocket, enabled, externalStream])
+    if (detectorModeRef.current === 'browser_wasm') {
+      initBrowserWasm()
+    }
+  }, [clearOverlay, connectWebSocket, enabled, externalStream, initBrowserWasm])
 
   // Frame loop + cooldown countdown updater
   useEffect(() => {
     if (!cameraActive || !enabled) return
+    if (detectorMode === 'browser_wasm') {
+      initBrowserWasm()
+    }
     timerRef.current = setInterval(() => {
       if (!wsRef.current || wsRef.current.readyState === WebSocket.CLOSED) {
         connectWebSocket()
-      } else {
-        captureAndSendFrame()
       }
+      captureAndSendFrame()
       const rem = Math.max(0, cooldownUntilRef.current - Date.now())
       setCooldownRemainingMs(rem)
     }, 90)
@@ -451,7 +612,14 @@ export function useGestureRecognizer({
         timerRef.current = null
       }
     }
-  }, [cameraActive, captureAndSendFrame, connectWebSocket, enabled])
+  }, [
+    cameraActive,
+    captureAndSendFrame,
+    connectWebSocket,
+    detectorMode,
+    enabled,
+    initBrowserWasm,
+  ])
 
   // Cleanup on unmount
   useEffect(() => {
@@ -499,6 +667,7 @@ export function useGestureRecognizer({
     cameraActive,
     cameraError,
     wsStatus,
+    detectorMode,
     detection,
     stabilityProgress,
     cooldownRemainingMs,

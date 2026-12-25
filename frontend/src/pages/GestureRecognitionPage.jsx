@@ -116,6 +116,7 @@ export default function GestureRecognitionPage() {
     cameraActive,
     cameraError,
     wsStatus,
+    detectorMode,
     detection,
     stabilityProgress,
     cooldownRemainingMs,
@@ -128,6 +129,7 @@ export default function GestureRecognitionPage() {
     autoInsert,
     stabilityThreshold: 4,
     cooldownMs: 2500,
+    preferBrowserWasm: Boolean(backendStatus.online && !backendStatus.mediapipeReady),
     onGestureConfirmed: handleGestureConfirmed,
   })
 
@@ -347,11 +349,17 @@ export default function GestureRecognitionPage() {
           }
         >
           {wsStatus === 'connected'
-            ? 'MediaPipe WS Connected'
+            ? detectorMode === 'browser_wasm'
+              ? 'Browser WASM + Classifier Ready'
+              : 'MediaPipe WS Connected'
             : wsStatus === 'connecting'
             ? 'Connecting Detector...'
             : wsStatus === 'error'
-            ? 'Detector WS Error'
+            ? detectorMode === 'browser_wasm'
+              ? 'Browser WASM + REST Mode'
+              : 'Detector WS Error'
+            : detectorMode === 'browser_wasm'
+            ? 'Browser WASM Ready'
             : 'Detector Idle'}
         </StatusBadge>
       </div>

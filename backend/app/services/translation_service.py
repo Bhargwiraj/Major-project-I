@@ -145,21 +145,104 @@ def _lookup_verified_sentence(
     return _ANY_LANG_INDEX.get(norm)
 
 
+_TRANSLATION_CACHE: dict[tuple[str, str, str, str], tuple[str, str]] = {}
+_MAX_CACHE_ENTRIES = 512
+
+
+def _cache_store(
+    key: tuple[str, str, str, str], translated: str, method: str
+) -> None:
+    if len(_TRANSLATION_CACHE) >= _MAX_CACHE_ENTRIES:
+        _TRANSLATION_CACHE.pop(next(iter(_TRANSLATION_CACHE)))
+    _TRANSLATION_CACHE[key] = (translated, method)
+
+
+async def _query_google_free(
+    text: str,
+    target_language: LanguageCode,
+    source_language: LanguageCode,
+    timeout_seconds: float,
+) -> tuple[Optional[str], Optional[str], str]:
+    params = {
+        "client": "gtx",
+        "sl": source_language,
+        "tl": target_language,
+        "dt": "t",
+        "q": text,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+            resp = await client.get(
+                "https://translate.googleapis.com/translate_a/single",
+                params=params,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                segments = data[0] if isinstance(data, list) and data else None
+                if isinstance(segments, list):
+                    joined = "".join(
+                        seg[0]
+                        for seg in segments
+                        if isinstance(seg, list) and seg and isinstance(seg[0], str)
+                    ).strip()
+                    if joined:
+                        return html.unescape(joined), None, "google_translate_api"
+                return None, "Google Translate returned an empty response.", "external_error"
+            return None, f"Translation provider returned HTTP {resp.status_code}.", "external_error"
+    except httpx.TimeoutException:
+        return None, "Translation service timed out. Please check your internet connection.", "external_timeout"
+    except Exception:
+        return None, "Translation service is unavailable offline. Predefined phrase demo mode remains available.", "external_unreachable"
+
+
+async def _query_mymemory(
+    text: str,
+    target_language: LanguageCode,
+    source_language: LanguageCode,
+    timeout_seconds: float,
+    email: str = "",
+) -> tuple[Optional[str], Optional[str], str]:
+    params = {"q": text, "langpair": f"{source_language}|{target_language}"}
+    if email:
+        params["de"] = email
+    try:
+        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+            resp = await client.get("https://api.mymemory.translated.net/get", params=params)
+            if resp.status_code == 200:
+                data = resp.json()
+                status_code = data.get("responseStatus")
+                translated = data.get("responseData", {}).get("translatedText")
+                if status_code == 200 and isinstance(translated, str) and translated.strip():
+                    return html.unescape(translated).strip(), None, "mymemory_api"
+                details = data.get("responseDetails") or "Translation provider error."
+                return None, f"Translation service error: {details}", "external_error"
+            return None, f"Translation provider returned HTTP {resp.status_code}.", "external_error"
+    except httpx.TimeoutException:
+        return None, "Translation service timed out. Please check your internet connection.", "external_timeout"
+    except Exception:
+        return None, "Translation service is unavailable offline. Predefined phrase demo mode remains available.", "external_unreachable"
+
+
 async def _query_external_translator(
     text: str,
     target_language: LanguageCode,
     source_language: LanguageCode,
 ) -> tuple[Optional[str], Optional[str], str]:
-    """Query configured server-side translation provider. Returns (text, error_note, method)."""
+    """Query configured server-side translation provider with automatic fallback. Returns (text, error_note, method)."""
     settings = get_settings()
     provider = settings.TRANSLATION_PROVIDER
 
     if provider == "none" and not settings.TRANSLATION_API_URL:
         return (
             None,
-            "Translation API is disabled (TRANSLATION_PROVIDER=none). Configure TRANSLATION_PROVIDER=mymemory or TRANSLATION_API_URL in backend/.env for arbitrary text; predefined phrase demo mode remains active.",
+            "Translation API is disabled (TRANSLATION_PROVIDER=none). Configure TRANSLATION_PROVIDER=auto or TRANSLATION_API_URL in backend/.env for arbitrary text; predefined phrase demo mode remains active.",
             "offline_unconfigured",
         )
+
+    cache_key = (provider, source_language, target_language, text)
+    if cache_key in _TRANSLATION_CACHE:
+        cached_text, cached_method = _TRANSLATION_CACHE[cache_key]
+        return cached_text, None, cached_method
 
     # Explicit custom LibreTranslate-compatible URL takes precedence when configured
     if settings.TRANSLATION_API_URL or provider == "libretranslate":
@@ -185,7 +268,9 @@ async def _query_external_translator(
                     data = resp.json()
                     translated = data.get("translatedText") or data.get("translated_text")
                     if isinstance(translated, str) and translated.strip():
-                        return translated.strip(), None, "libretranslate_api"
+                        cleaned = translated.strip()
+                        _cache_store(cache_key, cleaned, "libretranslate_api")
+                        return cleaned, None, "libretranslate_api"
                 return None, f"External translation server returned HTTP {resp.status_code}.", "external_error"
         except httpx.TimeoutException:
             return None, "Translation service timed out. Please try again.", "external_timeout"
@@ -209,33 +294,61 @@ async def _query_external_translator(
                 if resp.status_code == 200:
                     translations = resp.json().get("data", {}).get("translations", [])
                     if translations and translations[0].get("translatedText"):
-                        return html.unescape(translations[0]["translatedText"]).strip(), None, "google_cloud_api"
+                        cleaned = html.unescape(translations[0]["translatedText"]).strip()
+                        _cache_store(cache_key, cleaned, "google_cloud_api")
+                        return cleaned, None, "google_cloud_api"
                 return None, f"Google Cloud Translate returned HTTP {resp.status_code}.", "external_error"
         except httpx.TimeoutException:
             return None, "Translation service timed out. Please try again.", "external_timeout"
         except Exception:
             return None, "Translation service is currently unreachable.", "external_unreachable"
 
+    if provider in ("auto", "google_free", "google"):
+        translated, err_note, method = await _query_google_free(
+            text, target_language, source_language, settings.TRANSLATION_TIMEOUT_SECONDS
+        )
+        if translated is not None:
+            _cache_store(cache_key, translated, method)
+            return translated, None, method
+
+        if provider == "auto":
+            mm_text, mm_err, mm_method = await _query_mymemory(
+                text,
+                target_language,
+                source_language,
+                settings.TRANSLATION_TIMEOUT_SECONDS,
+                settings.TRANSLATION_API_EMAIL,
+            )
+            if mm_text is not None:
+                _cache_store(cache_key, mm_text, mm_method)
+                return mm_text, None, mm_method
+            return None, err_note or mm_err, method if method == "external_timeout" else mm_method
+
+        return None, err_note, method
+
     if provider == "mymemory":
-        params = {"q": text, "langpair": f"{source_language}|{target_language}"}
-        if settings.TRANSLATION_API_EMAIL:
-            params["de"] = settings.TRANSLATION_API_EMAIL
-        try:
-            async with httpx.AsyncClient(timeout=settings.TRANSLATION_TIMEOUT_SECONDS) as client:
-                resp = await client.get("https://api.mymemory.translated.net/get", params=params)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    status_code = data.get("responseStatus")
-                    translated = data.get("responseData", {}).get("translatedText")
-                    if status_code == 200 and isinstance(translated, str) and translated.strip():
-                        return html.unescape(translated).strip(), None, "mymemory_api"
-                    details = data.get("responseDetails") or "Translation provider error."
-                    return None, f"Translation service error: {details}", "external_error"
-                return None, f"Translation provider returned HTTP {resp.status_code}.", "external_error"
-        except httpx.TimeoutException:
-            return None, "Translation service timed out. Please check your internet connection.", "external_timeout"
-        except Exception:
-            return None, "Translation service is unavailable offline. Predefined phrase demo mode remains available.", "external_unreachable"
+        mm_text, mm_err, mm_method = await _query_mymemory(
+            text,
+            target_language,
+            source_language,
+            settings.TRANSLATION_TIMEOUT_SECONDS,
+            settings.TRANSLATION_API_EMAIL,
+        )
+        if mm_text is not None:
+            _cache_store(cache_key, mm_text, mm_method)
+            return mm_text, None, mm_method
+
+        # Automatic fallback to Google Translate when MyMemory hits HTTP 429 or shared-IP rate limits
+        g_text, g_err, g_method = await _query_google_free(
+            text, target_language, source_language, settings.TRANSLATION_TIMEOUT_SECONDS
+        )
+        if g_text is not None:
+            _cache_store(cache_key, g_text, g_method)
+            return g_text, None, g_method
+
+        if mm_method == "external_timeout" or g_method == "external_timeout":
+            return None, mm_err or g_err, "external_timeout"
+        return None, mm_err or g_err, mm_method
 
     return (
         None,

@@ -125,3 +125,49 @@ def test_arbitrary_translation_timeout_and_external_provider_mock(monkeypatch):
         assert "timed out" in (res_err.note or "").lower()
     finally:
         get_settings.cache_clear()
+
+
+def test_mymemory_429_cascades_to_google_translate_fallback(monkeypatch):
+    monkeypatch.setenv("TRANSLATION_PROVIDER", "mymemory")
+    get_settings.cache_clear()
+
+    class MockRateLimitWithFallbackClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, params=None):
+            if "mymemory.translated.net" in url:
+                class RateLimitResp:
+                    status_code = 429
+
+                    @staticmethod
+                    def json():
+                        return {}
+
+                return RateLimitResp()
+
+            class GoogleResp:
+                status_code = 200
+
+                @staticmethod
+                def json():
+                    return [[["नमस्ते मेरा नाम राम है", "hello my name is ram", None, None, 10]]]
+
+            return GoogleResp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", MockRateLimitWithFallbackClient)
+    try:
+        res = asyncio.run(
+            translate_text("hello my name is ram", target_language="hi", source_language="en")
+        )
+        assert res.translated is True
+        assert res.translated_text == "नमस्ते मेरा नाम राम है"
+        assert res.method == "google_translate_api"
+    finally:
+        get_settings.cache_clear()
