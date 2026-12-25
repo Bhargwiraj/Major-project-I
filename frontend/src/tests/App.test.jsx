@@ -437,4 +437,63 @@ describe('SignBridge Voice Translator, Speaker & Gesture Integration', () => {
     renderAt('/recognize')
     expect(await screen.findByText(/Browser WASM Ready/i)).toBeInTheDocument()
   })
+
+  it('clears untouched demo Hello! when Start Speaking is clicked and recovers from backend HTTP 302 via browser fallback', async () => {
+    createSpeechSynthesisMock([{ name: 'Microsoft David', lang: 'en-US', voiceURI: 'david' }])
+    const origFetch = globalThis.fetch
+    globalThis.fetch = vi.fn(async (url, opts) => {
+      const u = String(url)
+      if (u.includes('/api/translate')) {
+        const body = JSON.parse(opts?.body || '{}')
+        if (body.text.includes('know about')) {
+          return {
+            ok: true,
+            json: async () => ({
+              original_text: body.text,
+              translated_text: '',
+              translated: false,
+              source_language: 'en',
+              target_language: 'hi',
+              method: 'external_error',
+              is_verified_phrase: false,
+              note: 'Translation provider returned HTTP 302.',
+            }),
+          }
+        }
+      }
+      if (u.includes('translate.googleapis.com/translate_a/single')) {
+        return {
+          ok: true,
+          json: async () => [
+            [['नमस्ते मैं इसके बारे में जानना चाहता हूँ', 'hello this is I want to know about']],
+          ],
+        }
+      }
+      return origFetch(url, opts)
+    })
+
+    renderAt('/translate')
+    const sourceBox = screen.getByLabelText('Source text')
+    const outBox = screen.getByLabelText('Translated text')
+
+    // Default demo starts as 'Hello!'
+    expect(sourceBox.value).toBe('Hello!')
+
+    // Clicking Start Speaking without Clear All must replace untouched default 'Hello!'
+    fireEvent.click(screen.getByRole('button', { name: /Start Speaking/i }))
+    expect(sourceBox.value).toBe('')
+
+    act(() => {
+      latestRecognitionInstance.onresult({
+        resultIndex: 0,
+        results: [{ isFinal: true, 0: { transcript: 'hello this is I want to know about' } }],
+      })
+    })
+
+    expect(sourceBox.value).toBe('hello this is I want to know about')
+    await waitFor(() =>
+      expect(outBox.textContent).toContain('नमस्ते मैं इसके बारे में जानना चाहता हूँ')
+    )
+    expect(outBox.textContent).not.toContain('HTTP 302')
+  })
 })

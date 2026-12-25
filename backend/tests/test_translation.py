@@ -171,3 +171,83 @@ def test_mymemory_429_cascades_to_google_translate_fallback(monkeypatch):
         assert res.method == "google_translate_api"
     finally:
         get_settings.cache_clear()
+
+
+def test_google_302_cascades_to_clients5_and_rejects_echoed_text(monkeypatch):
+    monkeypatch.setenv("TRANSLATION_PROVIDER", "auto")
+    get_settings.cache_clear()
+
+    class MockRedirectAndEchoClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, params=None):
+            if "translate.googleapis.com" in url:
+                class RedirectResp:
+                    status_code = 302
+
+                    @staticmethod
+                    def json():
+                        return {}
+
+                return RedirectResp()
+
+            if "clients5.google.com" in url:
+                if params and "echoed test sentence" in params.get("q", ""):
+                    class EchoResp:
+                        status_code = 200
+
+                        @staticmethod
+                        def json():
+                            return ["echoed test sentence"]
+
+                    return EchoResp()
+
+                class Clients5Resp:
+                    status_code = 200
+
+                    @staticmethod
+                    def json():
+                        return ["नमस्ते, मैं इसके बारे में जानना चाहता हूँ"]
+
+                return Clients5Resp()
+
+            # MyMemory also echoes when asked about "echoed test sentence"
+            class EchoMmResp:
+                status_code = 200
+
+                @staticmethod
+                def json():
+                    return {
+                        "responseStatus": 200,
+                        "responseData": {"translatedText": "echoed test sentence"},
+                    }
+
+            return EchoMmResp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", MockRedirectAndEchoClient)
+    try:
+        res = asyncio.run(
+            translate_text(
+                "Hello this is I want to know about",
+                target_language="hi",
+                source_language="en",
+            )
+        )
+        assert res.translated is True
+        assert res.translated_text == "नमस्ते, मैं इसके बारे में जानना चाहता हूँ"
+        assert res.method == "google_clients5_api"
+
+        echoed = asyncio.run(
+            translate_text("echoed test sentence", target_language="hi", source_language="en")
+        )
+        assert echoed.translated is False
+        assert echoed.translated_text == ""
+    finally:
+        get_settings.cache_clear()

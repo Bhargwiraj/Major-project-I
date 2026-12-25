@@ -25,7 +25,7 @@ import { getLanguageMeta } from '../constants/languages'
 import { useAppContext } from '../context/AppContext'
 import { useSpeaker } from '../hooks/useSpeaker'
 import { useSpeechToText } from '../hooks/useSpeechToText'
-import { translateSentence } from '../services/api'
+import { translateSentence, translateViaBrowserFallback } from '../services/api'
 import LanguageSelector from '../components/LanguageSelector'
 import StatusBadge from '../components/StatusBadge'
 
@@ -68,6 +68,7 @@ export default function TranslationPage() {
   const targetLangRef = useRef(targetLanguage)
   const autoSpeakRef = useRef(autoSpeakAfterTranslate)
   const inputTextRef = useRef(inputText)
+  const isDefaultDemoRef = useRef(true)
   const translateSeqRef = useRef(0)
 
   useEffect(() => {
@@ -114,31 +115,55 @@ export default function TranslationPage() {
       const seq = ++translateSeqRef.current
       setIsLoading(true)
       setWorkflowStatus('Translating...')
+      const applyTranslatedSuccess = async (translatedOut, method, isVerified, detectedSrc, note = '') => {
+        setTranslatedText(translatedOut)
+        setSpeakerText(translatedOut)
+        speaker.setVoiceLanguage(toLang)
+        setTranslationMeta({
+          method,
+          isVerified,
+          translated: true,
+          detectedSource: detectedSrc || fromLang,
+          note,
+        })
+        setWorkflowStatus('Translation completed.')
+        addHistoryItem({
+          type: 'translation',
+          text: trimmed,
+          translatedText: translatedOut,
+          language: toLang,
+        })
+        if (autoPlay || autoSpeakRef.current) {
+          await speaker.speak(translatedOut, toLang)
+        }
+        return translatedOut
+      }
+
       try {
         const res = await translateSentence(trimmed, toLang, fromLang)
         if (seq !== translateSeqRef.current) return null
         if (res.translated) {
-          setTranslatedText(res.translated_text)
-          setSpeakerText(res.translated_text)
-          speaker.setVoiceLanguage(toLang)
-          setTranslationMeta({
-            method: res.method,
-            isVerified: res.is_verified_phrase,
-            translated: true,
-            detectedSource: res.source_language || fromLang,
-            note: res.note || '',
-          })
-          setWorkflowStatus('Translation completed.')
-          addHistoryItem({
-            type: 'translation',
-            text: trimmed,
-            translatedText: res.translated_text,
-            language: toLang,
-          })
-          if (autoPlay || autoSpeakRef.current) {
-            await speaker.speak(res.translated_text, toLang)
+          return await applyTranslatedSuccess(
+            res.translated_text,
+            res.method,
+            res.is_verified_phrase,
+            res.source_language,
+            res.note || ''
+          )
+        }
+
+        // If cloud backend external translator hit HTTP 302/429, retry from browser IP
+        if (res.method !== 'offline_unconfigured') {
+          const browserFallback = await translateViaBrowserFallback(trimmed, fromLang, toLang)
+          if (seq !== translateSeqRef.current) return null
+          if (browserFallback?.translated) {
+            return await applyTranslatedSuccess(
+              browserFallback.translated_text,
+              browserFallback.method,
+              false,
+              browserFallback.source_language
+            )
           }
-          return res.translated_text
         }
 
         // Translation provider disabled or unreachable
@@ -159,21 +184,18 @@ export default function TranslationPage() {
             ? translateLocallyWithDirection(trimmed, null, toLang)
             : translateLocallyWithDirection(trimmed, fromLang, toLang)
         if (local !== null) {
-          setTranslatedText(local)
-          setSpeakerText(local)
-          speaker.setVoiceLanguage(toLang)
-          setTranslationMeta({
-            method: 'offline_verified_dictionary',
-            isVerified: true,
-            translated: true,
-            detectedSource: fromLang,
-            note: '',
-          })
-          setWorkflowStatus('Translation completed.')
-          if (autoPlay || autoSpeakRef.current) {
-            await speaker.speak(local, toLang)
-          }
-          return local
+          return await applyTranslatedSuccess(local, 'offline_verified_dictionary', true, fromLang)
+        }
+
+        const browserFallback = await translateViaBrowserFallback(trimmed, fromLang, toLang)
+        if (seq !== translateSeqRef.current) return null
+        if (browserFallback?.translated) {
+          return await applyTranslatedSuccess(
+            browserFallback.translated_text,
+            browserFallback.method,
+            false,
+            browserFallback.source_language
+          )
         }
 
         setTranslatedText('')
@@ -200,6 +222,7 @@ export default function TranslationPage() {
     (spokenChunk) => {
       const clean = (spokenChunk || '').trim()
       if (!clean) return
+      isDefaultDemoRef.current = false
       setWorkflowStatus('Speech recognized.')
       const prev = inputTextRef.current
       const nextComplete = prev ? `${prev.trim()} ${clean}` : clean
@@ -222,6 +245,18 @@ export default function TranslationPage() {
     language: speakInLanguage,
     onFinalCaption: handleVoiceRecognized,
   })
+
+  const handleStartSpeaking = () => {
+    if (isDefaultDemoRef.current && inputTextRef.current.trim() === 'Hello!') {
+      isDefaultDemoRef.current = false
+      inputTextRef.current = ''
+      setInputText('')
+      setTranslatedText('')
+    } else {
+      isDefaultDemoRef.current = false
+    }
+    stt.startListening()
+  }
 
   // Sync voice status messages into workflow banner
   useEffect(() => {
@@ -269,6 +304,7 @@ export default function TranslationPage() {
 
   const handleClearSource = () => {
     translateSeqRef.current += 1
+    isDefaultDemoRef.current = false
     setIsLoading(false)
     setInputText('')
     stt.resetTranscript()
@@ -277,6 +313,7 @@ export default function TranslationPage() {
 
   const handleClearAll = () => {
     translateSeqRef.current += 1
+    isDefaultDemoRef.current = false
     setIsLoading(false)
     stt.stopListening()
     stt.resetTranscript()
@@ -289,6 +326,7 @@ export default function TranslationPage() {
   }
 
   const handleRerecord = () => {
+    isDefaultDemoRef.current = false
     stt.stopListening()
     stt.resetTranscript()
     setInputText('')
@@ -323,6 +361,7 @@ export default function TranslationPage() {
   }
 
   const handleQuickPhrase = (phraseObj) => {
+    isDefaultDemoRef.current = false
     const srcLang = speakInLanguage === 'auto' ? 'en' : speakInLanguage
     const srcText = phraseObj[srcLang]
     setInputText(srcText)
@@ -413,7 +452,7 @@ export default function TranslationPage() {
               {!stt.isListening ? (
                 <button
                   type="button"
-                  onClick={stt.startListening}
+                  onClick={handleStartSpeaking}
                   className="inline-flex flex-1 items-center justify-center gap-2 rounded-xl bg-cyan-500 px-4 py-2.5 text-sm font-semibold text-slate-950 shadow-md shadow-cyan-500/20 transition hover:bg-cyan-400"
                 >
                   <Mic className="h-4 w-4" aria-hidden="true" />
@@ -473,7 +512,10 @@ export default function TranslationPage() {
               <textarea
                 aria-label="Source text"
                 value={inputText}
-                onChange={(e) => setInputText(e.target.value)}
+                onChange={(e) => {
+                  isDefaultDemoRef.current = false
+                  setInputText(e.target.value)
+                }}
                 rows={5}
                 placeholder="Speak via microphone or type any English, Hindi, or Spanish sentence..."
                 className="w-full rounded-xl border border-slate-700 bg-[#060d1b] p-4 text-base text-white placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none focus:ring-2 focus:ring-cyan-400/25"

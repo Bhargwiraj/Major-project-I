@@ -27,7 +27,7 @@ import {
 import { useAppContext } from '../context/AppContext'
 import { useGestureRecognizer } from '../hooks/useGestureRecognizer'
 import { useSpeaker } from '../hooks/useSpeaker'
-import { translateSentence } from '../services/api'
+import { translateSentence, translateViaBrowserFallback } from '../services/api'
 import LanguageSelector from '../components/LanguageSelector'
 import StatusBadge from '../components/StatusBadge'
 
@@ -248,15 +248,44 @@ export default function GestureRecognitionPage() {
         setTranslatedOutput(res.translated_text)
         setTranslationNote('')
         setActionStatus(`Translated (${sourceLanguage.toUpperCase()} → ${targetLanguage.toUpperCase()}) via ${res.method}.`)
-      } else {
-        setTranslatedOutput('')
-        setTranslationNote(res.note || 'Translation unavailable for custom text offline.')
-        setActionStatus('Custom text outside verified phrasebook cannot be translated offline.')
+        addHistoryItem({
+          type: 'translation',
+          text: originalMessage,
+          translatedText: res.translated_text,
+          language: targetLanguage,
+        })
+        return
       }
+
+      if (res.method !== 'offline_unconfigured') {
+        const fallback = await translateViaBrowserFallback(
+          originalMessage,
+          sourceLanguage,
+          targetLanguage
+        )
+        if (fallback?.translated) {
+          setTranslatedOutput(fallback.translated_text)
+          setTranslationNote('')
+          setActionStatus(
+            `Translated (${sourceLanguage.toUpperCase()} → ${targetLanguage.toUpperCase()}) via ${fallback.method}.`
+          )
+          addHistoryItem({
+            type: 'translation',
+            text: originalMessage,
+            translatedText: fallback.translated_text,
+            language: targetLanguage,
+          })
+          return
+        }
+      }
+
+      setTranslatedOutput('')
+      setTranslationNote(res.note || 'Translation unavailable for custom text offline.')
+      setActionStatus('Custom text outside verified phrasebook cannot be translated offline.')
       addHistoryItem({
         type: 'translation',
         text: originalMessage,
-        translatedText: res.translated ? res.translated_text : '',
+        translatedText: '',
         language: targetLanguage,
       })
     } catch (err) {
@@ -266,7 +295,20 @@ export default function GestureRecognitionPage() {
         setTranslationNote('')
         setActionStatus('Translated using offline verified phrasebook.')
       } else {
-        setActionStatus(err?.message || 'Translation service unreachable.')
+        const fallback = await translateViaBrowserFallback(
+          originalMessage,
+          sourceLanguage,
+          targetLanguage
+        )
+        if (fallback?.translated) {
+          setTranslatedOutput(fallback.translated_text)
+          setTranslationNote('')
+          setActionStatus(
+            `Translated (${sourceLanguage.toUpperCase()} → ${targetLanguage.toUpperCase()}) via ${fallback.method}.`
+          )
+        } else {
+          setActionStatus(err?.message || 'Translation service unreachable.')
+        }
       }
     } finally {
       setIsTranslating(false)

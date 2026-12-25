@@ -147,6 +147,13 @@ def _lookup_verified_sentence(
 
 _TRANSLATION_CACHE: dict[tuple[str, str, str, str], tuple[str, str]] = {}
 _MAX_CACHE_ENTRIES = 512
+_BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+}
 
 
 def _cache_store(
@@ -155,6 +162,22 @@ def _cache_store(
     if len(_TRANSLATION_CACHE) >= _MAX_CACHE_ENTRIES:
         _TRANSLATION_CACHE.pop(next(iter(_TRANSLATION_CACHE)))
     _TRANSLATION_CACHE[key] = (translated, method)
+
+
+def _is_meaningful_translation(
+    source_text: str,
+    candidate: str,
+    source_language: LanguageCode,
+    target_language: LanguageCode,
+) -> bool:
+    if not candidate or not candidate.strip():
+        return False
+    if source_language == target_language:
+        return True
+    words = source_text.strip().split()
+    if len(words) >= 2 and candidate.strip().lower() == source_text.strip().lower():
+        return False
+    return True
 
 
 async def _query_google_free(
@@ -171,7 +194,9 @@ async def _query_google_free(
         "q": text,
     }
     try:
-        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+        async with httpx.AsyncClient(
+            timeout=timeout_seconds, headers=_BROWSER_HEADERS
+        ) as client:
             resp = await client.get(
                 "https://translate.googleapis.com/translate_a/single",
                 params=params,
@@ -185,9 +210,54 @@ async def _query_google_free(
                         for seg in segments
                         if isinstance(seg, list) and seg and isinstance(seg[0], str)
                     ).strip()
-                    if joined:
-                        return html.unescape(joined), None, "google_translate_api"
+                    cleaned = html.unescape(joined)
+                    if _is_meaningful_translation(
+                        text, cleaned, source_language, target_language
+                    ):
+                        return cleaned, None, "google_translate_api"
                 return None, "Google Translate returned an empty response.", "external_error"
+            return None, f"Translation provider returned HTTP {resp.status_code}.", "external_error"
+    except httpx.TimeoutException:
+        return None, "Translation service timed out. Please check your internet connection.", "external_timeout"
+    except Exception:
+        return None, "Translation service is unavailable offline. Predefined phrase demo mode remains available.", "external_unreachable"
+
+
+async def _query_google_clients5(
+    text: str,
+    target_language: LanguageCode,
+    source_language: LanguageCode,
+    timeout_seconds: float,
+) -> tuple[Optional[str], Optional[str], str]:
+    params = {
+        "client": "dict-chrome-ex",
+        "sl": source_language,
+        "tl": target_language,
+        "q": text,
+    }
+    try:
+        async with httpx.AsyncClient(
+            timeout=timeout_seconds, headers=_BROWSER_HEADERS
+        ) as client:
+            resp = await client.get(
+                "https://clients5.google.com/translate_a/t",
+                params=params,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                extracted = ""
+                if isinstance(data, list) and data:
+                    first = data[0]
+                    if isinstance(first, str):
+                        extracted = " ".join(s for s in data if isinstance(s, str)).strip()
+                    elif isinstance(first, list) and first and isinstance(first[0], str):
+                        extracted = str(first[0]).strip()
+                cleaned = html.unescape(extracted)
+                if _is_meaningful_translation(
+                    text, cleaned, source_language, target_language
+                ):
+                    return cleaned, None, "google_clients5_api"
+                return None, "Secondary translation endpoint returned empty output.", "external_error"
             return None, f"Translation provider returned HTTP {resp.status_code}.", "external_error"
     except httpx.TimeoutException:
         return None, "Translation service timed out. Please check your internet connection.", "external_timeout"
@@ -206,14 +276,20 @@ async def _query_mymemory(
     if email:
         params["de"] = email
     try:
-        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+        async with httpx.AsyncClient(
+            timeout=timeout_seconds, headers=_BROWSER_HEADERS
+        ) as client:
             resp = await client.get("https://api.mymemory.translated.net/get", params=params)
             if resp.status_code == 200:
                 data = resp.json()
                 status_code = data.get("responseStatus")
                 translated = data.get("responseData", {}).get("translatedText")
-                if status_code == 200 and isinstance(translated, str) and translated.strip():
-                    return html.unescape(translated).strip(), None, "mymemory_api"
+                if status_code == 200 and isinstance(translated, str):
+                    cleaned = html.unescape(translated).strip()
+                    if _is_meaningful_translation(
+                        text, cleaned, source_language, target_language
+                    ):
+                        return cleaned, None, "mymemory_api"
                 details = data.get("responseDetails") or "Translation provider error."
                 return None, f"Translation service error: {details}", "external_error"
             return None, f"Translation provider returned HTTP {resp.status_code}.", "external_error"
@@ -311,6 +387,13 @@ async def _query_external_translator(
             _cache_store(cache_key, translated, method)
             return translated, None, method
 
+        c5_text, c5_err, c5_method = await _query_google_clients5(
+            text, target_language, source_language, settings.TRANSLATION_TIMEOUT_SECONDS
+        )
+        if c5_text is not None:
+            _cache_store(cache_key, c5_text, c5_method)
+            return c5_text, None, c5_method
+
         if provider == "auto":
             mm_text, mm_err, mm_method = await _query_mymemory(
                 text,
@@ -322,9 +405,14 @@ async def _query_external_translator(
             if mm_text is not None:
                 _cache_store(cache_key, mm_text, mm_method)
                 return mm_text, None, mm_method
-            return None, err_note or mm_err, method if method == "external_timeout" else mm_method
+            final_method = (
+                "external_timeout"
+                if "external_timeout" in (method, c5_method, mm_method)
+                else mm_method
+            )
+            return None, err_note or c5_err or mm_err, final_method
 
-        return None, err_note, method
+        return None, err_note or c5_err, method if method == "external_timeout" else c5_method
 
     if provider == "mymemory":
         mm_text, mm_err, mm_method = await _query_mymemory(
@@ -338,7 +426,7 @@ async def _query_external_translator(
             _cache_store(cache_key, mm_text, mm_method)
             return mm_text, None, mm_method
 
-        # Automatic fallback to Google Translate when MyMemory hits HTTP 429 or shared-IP rate limits
+        # Automatic fallback when MyMemory hits HTTP 429 or shared-IP rate limits
         g_text, g_err, g_method = await _query_google_free(
             text, target_language, source_language, settings.TRANSLATION_TIMEOUT_SECONDS
         )
@@ -346,9 +434,16 @@ async def _query_external_translator(
             _cache_store(cache_key, g_text, g_method)
             return g_text, None, g_method
 
-        if mm_method == "external_timeout" or g_method == "external_timeout":
-            return None, mm_err or g_err, "external_timeout"
-        return None, mm_err or g_err, mm_method
+        c5_text, c5_err, c5_method = await _query_google_clients5(
+            text, target_language, source_language, settings.TRANSLATION_TIMEOUT_SECONDS
+        )
+        if c5_text is not None:
+            _cache_store(cache_key, c5_text, c5_method)
+            return c5_text, None, c5_method
+
+        if "external_timeout" in (mm_method, g_method, c5_method):
+            return None, mm_err or g_err or c5_err, "external_timeout"
+        return None, mm_err or g_err or c5_err, mm_method
 
     return (
         None,
