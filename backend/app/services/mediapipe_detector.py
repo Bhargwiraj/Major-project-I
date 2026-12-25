@@ -1,12 +1,19 @@
 """MediaPipe HandLandmarker + OpenCV frame recognition service (supports 1 & 2 hands)."""
 
 import base64
+import io
 import threading
 import time
 from typing import Optional
 
-import cv2
 import numpy as np
+
+try:
+    import cv2  # type: ignore
+except Exception:
+    cv2 = None  # Fallback to Pillow if headless container lacks libGL.so.1
+
+from PIL import Image
 
 from app.config import get_settings
 from app.models.schemas import GestureRecognitionResponse, LanguageCode, LandmarkPoint
@@ -88,9 +95,20 @@ class MediaPipeHandService:
                 status_message=self._init_error or "Hand detector unavailable.",
             )
 
-        np_buf = np.frombuffer(image_bytes, dtype=np.uint8)
-        bgr_frame = cv2.imdecode(np_buf, cv2.IMREAD_COLOR)
-        if bgr_frame is None or bgr_frame.size == 0:
+        rgb_frame: Optional[np.ndarray] = None
+        if cv2 is not None:
+            np_buf = np.frombuffer(image_bytes, dtype=np.uint8)
+            bgr_frame = cv2.imdecode(np_buf, cv2.IMREAD_COLOR)
+            if bgr_frame is not None and bgr_frame.size > 0:
+                rgb_frame = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
+        else:
+            try:
+                pil_img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+                rgb_frame = np.asarray(pil_img, dtype=np.uint8)
+            except Exception:
+                rgb_frame = None
+
+        if rgb_frame is None or rgb_frame.size == 0:
             elapsed = round((time.perf_counter() - start) * 1000, 2)
             return GestureRecognitionResponse(
                 hand_detected=False,
@@ -99,7 +117,6 @@ class MediaPipeHandService:
                 status_message="Could not decode video frame.",
             )
 
-        rgb_frame = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2RGB)
         mp_image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=rgb_frame)
 
         with self._lock:

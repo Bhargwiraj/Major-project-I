@@ -166,7 +166,37 @@ TTS_TIMEOUT_SECONDS=8.0
 
 ---
 
-## 6. MCA Examination Live Demo Guide
+## 6. Cloud Deployment Guide (Render Backend + Vercel Frontend)
+
+### Step 1 — Deploy Backend on Render (`render.com`)
+1. Connect GitHub repo `https://github.com/Bhargwiraj/Major-project-I.git` in Render (**New → Web Service**).
+2. Configure:
+   - **Root Directory:** `backend`
+   - **Runtime:** `Python 3` *(or `Docker` using `backend/Dockerfile`)*
+   - **Build Command:** `pip install -r requirements.txt`
+   - **Start Command:** `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
+3. Add **Environment Variables** on Render:
+   - `PYTHON_VERSION` = `3.12.8`
+   - `TRANSLATION_PROVIDER` = `mymemory`
+   - `TTS_PROVIDER` = `gtts`
+   - `CORS_ORIGINS` = `https://your-vercel-app.vercel.app` *(all `*.vercel.app` origins are also allowed automatically)*
+4. Deploy and open `https://<your-render-service>.onrender.com/api/health` to confirm `"status": "ok"`.
+
+### Step 2 — Deploy Frontend on Vercel (`vercel.com`)
+1. Import the same GitHub repository in Vercel (**Add New → Project**).
+2. Configure:
+   - **Root Directory:** `frontend`
+   - **Framework Preset:** `Vite`
+   - **Build Command:** `npm run build`
+   - **Output Directory:** `dist`
+3. Add **Environment Variables** on Vercel (before deploying, or **Redeploy** after adding):
+   - `VITE_API_BASE_URL` = `https://<your-render-service>.onrender.com` *(no trailing slash)*
+   - `VITE_WS_BASE_URL` = `wss://<your-render-service>.onrender.com` *(no trailing slash)*
+4. Click **Deploy** (or **Deployments → Redeploy** if you added env vars afterward, because Vite injects `VITE_*` variables at build time).
+
+---
+
+## 7. MCA Examination Live Demo Guide
 
 1. **Start Backend & Frontend** in two PowerShell terminals (`uvicorn` on `:8000`, `vite` on `:5173`).
 2. **Verify System Status** on `http://localhost:5173/dashboard` — confirm **FastAPI Online** and **MediaPipe HandLandmarker Ready** badges are green.
@@ -193,7 +223,7 @@ TTS_TIMEOUT_SECONDS=8.0
 
 ---
 
-## 7. Troubleshooting
+## 8. Troubleshooting
 
 | Issue | Solution |
 |---|---|

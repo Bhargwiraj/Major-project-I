@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useState } from 'react'
-import { fetchHealth } from '../services/api'
+import { API_BASE_URL, fetchHealth } from '../services/api'
 
 const HISTORY_STORAGE_KEY = 'signbridge_comm_history_v1'
 const LANGUAGE_STORAGE_KEY = 'signbridge_language_v1'
@@ -133,13 +133,27 @@ export function AppProvider({ children }) {
       })
       return true
     } catch (err) {
+      const isHostedBrowser =
+        typeof window !== 'undefined' &&
+        !['localhost', '127.0.0.1'].includes(window.location.hostname)
+      const pointsToLocalhost =
+        API_BASE_URL.includes('localhost') || API_BASE_URL.includes('127.0.0.1')
+
+      let friendlyDetail = err?.message || 'Cannot reach FastAPI backend on port 8000'
+      if (isHostedBrowser && pointsToLocalhost) {
+        friendlyDetail =
+          'Set VITE_API_BASE_URL to your Render backend URL in Vercel Environment Variables and redeploy.'
+      } else if (isHostedBrowser) {
+        friendlyDetail = `Connecting to ${API_BASE_URL} (Render free instances may take ~45s to wake up)...`
+      }
+
       setBackendStatus({
         loading: false,
         online: false,
         mediapipeReady: false,
         backendTtsReady: false,
         translationProvider: 'none',
-        detail: err?.message || 'Cannot reach FastAPI backend on port 8000',
+        detail: friendlyDetail,
         activeRooms: 0,
       })
       return false
@@ -148,9 +162,9 @@ export function AppProvider({ children }) {
 
   useEffect(() => {
     refreshBackendHealth()
-    const timer = setInterval(refreshBackendHealth, 15000)
+    const timer = setInterval(refreshBackendHealth, backendStatus.online ? 15000 : 5000)
     return () => clearInterval(timer)
-  }, [refreshBackendHealth])
+  }, [backendStatus.online, refreshBackendHealth])
 
   return (
     <AppContext.Provider

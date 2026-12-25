@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: signbridge-backend
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: APP_ENV
+        value: production
+      - key: TRANSLATION_PROVIDER
+        value: mymemory
+      - key: TTS_PROVIDER
+        value: gtts
+      - key: MEDIAPIPE_MODEL_PATH
+        value: models/hand_landmarker.task

@@ -150,7 +150,7 @@ export default function Layout({ children }) {
               <StatusBadge tone={backendStatus.online ? 'cyan' : 'danger'}>
                 {backendStatus.online
                   ? 'FastAPI + WebSocket Connected'
-                  : 'FastAPI Disconnected (Start backend on :8000)'}
+                  : backendStatus.detail || 'FastAPI Disconnected'}
               </StatusBadge>
             </div>
           </div>
